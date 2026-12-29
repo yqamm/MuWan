@@ -429,7 +429,7 @@ export class AudioCacheProxy {
     if (req.method === 'HEAD') {
       return;
     }
-    await this.sendFileRange(client, tmpPath, rangeStart, contentLength);
+    await this.sendFileRange(client, tmpPath, rangeStart, contentLength, mediaPath);
   }
 
   /**
@@ -841,18 +841,27 @@ export class AudioCacheProxy {
     client: socket.TCPSocketConnection,
     filePath: string,
     start: number,
-    length: number
+    length: number,
+    completedPath?: string
   ): Promise<void> {
     let file: fs.File | null = null;
     try {
-      file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+      try {
+        file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
+      } catch (e) {
+        // 异步打开临时文件期间，下载可能已完成并重命名。
+        if (completedPath === undefined) {
+          throw new Error((e as BusinessError).message);
+        }
+        file = await fs.open(completedPath, fs.OpenMode.READ_ONLY);
+      }
       let remaining = length;
       let offset = start;
       const chunkSize = AudioCacheProxy.SEND_CHUNK_SIZE;
       while (remaining > 0) {
         const readLen = Math.min(remaining, chunkSize);
         const buf = new ArrayBuffer(readLen);
-        const read = fs.readSync(file.fd, buf, { offset: offset });
+        const read: number = await fs.read(file.fd, buf, { offset: offset });
         if (read <= 0) {
           break;
         }
@@ -868,7 +877,7 @@ export class AudioCacheProxy {
     } finally {
       if (file !== null) {
         try {
-          fs.closeSync(file);
+          await fs.close(file);
         } catch (e) {
           // 忽略
         }

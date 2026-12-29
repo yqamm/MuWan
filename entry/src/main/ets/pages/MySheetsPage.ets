@@ -26,7 +26,6 @@ import { JsonUtil } from '../utils/JsonUtil';
 import { DialogManager } from '../utils/DialogUtils';
 import { listeningLevel, buildLevelTable, getLevelColor, LevelRangeInfo, LEVEL_TEXT_COLOR, LevelInfo } from '../utils/ListeningLevel';
 import { musicHistory } from '../core/MusicHistory';
-import { FileUtils } from '../utils/FileUtils';
 import { PathConst } from '../common/PathConst';
 import { fileUri, fileIo as fs, picker } from '@kit.CoreFileKit';
 import { ContextHolder } from '../common/ContextHolder';
@@ -93,6 +92,8 @@ export struct MySheetsPage {
   @Local sheetCoverUri: string = '';
   /** 用户是否重新选择了封面（未重选时不覆盖原封面） */
   private sheetCoverPicked: boolean = false;
+  @Local pickingSheetCover: boolean = false;
+  private sheetFormVersion: number = 0;
   /** 导入半模态（导入歌单/导入单曲共用，importSingleMode 区分） */
   @Local showImportSheet: boolean = false;
   @Local importSingleMode: boolean = false;
@@ -855,6 +856,7 @@ export struct MySheetsPage {
     this.newSheetTitle = '';
     this.newSheetDesc = '';
     this.sheetCoverUri = '';
+    this.sheetFormVersion += 1;
     this.sheetCoverPicked = false;
     this.showCreateSheet = true;
   }
@@ -1287,12 +1289,18 @@ export struct MySheetsPage {
     this.editSheetTitle = row.title;
     this.editSheetDesc = row.description;
     this.sheetCoverUri = row.coverUrl;
+    this.sheetFormVersion += 1;
     this.sheetCoverPicked = false;
     this.showEditSheet = true;
   }
 
   /** 选择歌单封面（图片选择器 → 拷贝到沙箱，避免选择器临时授权失效后封面丢失） */
   private async pickSheetCover(): Promise<void> {
+    if (this.pickingSheetCover) {
+      return;
+    }
+    this.pickingSheetCover = true;
+    const version: number = this.sheetFormVersion;
     try {
       const photoPicker = new photoAccessHelper.PhotoViewPicker();
       const selectOptions = new photoAccessHelper.PhotoSelectOptions();
@@ -1303,17 +1311,39 @@ export struct MySheetsPage {
         return;
       }
       const destDir = PathConst.dataPath + 'sheetCover/';
-      FileUtils.checkAndCreateDir(destDir);
+      if (!await fs.access(destDir)) {
+        await fs.mkdir(destDir, true);
+      }
       const destPath = destDir + 'sheet_' + Date.now().toString() + '.jpg';
-      const src = fs.openSync(result.photoUris[0], fs.OpenMode.READ_ONLY);
-      const dst = fs.openSync(destPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      fs.copyFileSync(src.fd, dst.fd);
-      fs.closeSync(src);
-      fs.closeSync(dst);
+      const src: fs.File = await fs.open(result.photoUris[0], fs.OpenMode.READ_ONLY);
+      try {
+        const dst: fs.File = await fs.open(destPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+        try {
+          await fs.copyFile(src.fd, dst.fd);
+        } finally {
+          try {
+            await fs.close(dst);
+          } catch (e) {
+            // 忽略关闭错误，保留原始异常。
+          }
+        }
+      } finally {
+        try {
+          await fs.close(src);
+        } catch (e) {
+          // 忽略关闭错误，保留原始异常。
+        }
+      }
+      // 拷贝期间可能已关闭表单并打开另一张歌单。
+      if (version !== this.sheetFormVersion) {
+        return;
+      }
       this.sheetCoverUri = fileUri.getUriFromPath(destPath);
       this.sheetCoverPicked = true;
     } catch (e) {
       // 用户取消选择或拷贝失败：保持原有封面
+    } finally {
+      this.pickingSheetCover = false;
     }
   }
 
@@ -2973,6 +3003,7 @@ export struct MySheetsPage {
           }
         })
       Button(isCreate ? (this.creating ? '创建中...' : '创建') : '保存')
+        .enabled(!this.pickingSheetCover)
         .width('100%')
         .height(42)
         .fontSize(15)
