@@ -24,6 +24,8 @@ import { sheetPreferType, sheetTopAvoidVp } from '../utils/BreakpointUtils';
   import { lyricManager } from '../core/LyricManager';
 import { LOCAL_PLUGIN_PLATFORM } from '../common/Consts';
 import { showUiToast } from '../utils/UiUtils';
+import { PreferredSourceStore } from '../core/PreferredSourceStore';
+import { SourceHealthStore } from '../core/SourceHealthStore';
 
 /** 快捷操作按钮数据（ForEach 数据源） */
 class QuickActionSpec {
@@ -227,7 +229,8 @@ export struct MusicOptionsSheet {
     const isLocalExisting = localMusicSheet.isLocalMusicExisting(this.displayItem) !== null;
     const items: Array<OptionEntry> = [];
     items.push(new OptionEntry($r('sys.symbol.link'), '来源',
-      (): void => { this.changeSource(); }, this.sourcePlatform));
+      (): void => { this.changeSource(); },
+      this.sourcePlatform + SourceHealthStore.statusSuffix(this.sourcePlatform)));
     items.push(new OptionEntry($r('sys.symbol.hash'), 'ID',
       (): void => { this.copyText(this.displayItem.id, 'ID'); }, this.displayItem.id, true));
     items.push(new OptionEntry($r('sys.symbol.person'), '歌手',
@@ -453,10 +456,11 @@ export struct MusicOptionsSheet {
         trackPlayer.changeSource(target).then((ok: boolean): void => {
           if (ok) {
             musicSheet.replaceMusicEverywhere(item, target);
+            PreferredSourceStore.setPreferred(target);
             this.sourcePlatform = target.platform;
             this.showToast('已更换为「' + target.platform + '」音源');
           } else {
-            this.showToast('更换音源失败');
+            this.showToast('「' + target.platform + '」音源不可用，请换一个');
           }
         });
         return;
@@ -465,6 +469,7 @@ export struct MusicOptionsSheet {
       const inQueue = trackPlayer.replaceInQueue(item, target);
       const saved = musicSheet.replaceMusicEverywhere(item, target);
       if (inQueue || saved > 0) {
+        PreferredSourceStore.setPreferred(target);
         this.sourcePlatform = target.platform;
         this.showToast('已更换为「' + target.platform + '」音源');
       } else {

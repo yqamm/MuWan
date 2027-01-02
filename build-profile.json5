@@ -5,13 +5,13 @@
         "name": "default",
         "type": "HarmonyOS",
         "material": {
-          "storeFile": "D:/HM/Harmony/MuWan/ziyuan/zs/ts/yuts.p12",
+          "storeFile": "D:/Harmony/MuWan/ziyuan/zs/ts/yuts.p12",
           "storePassword": "00000018E98E6036DD2EB0A397242874BA94A9F80A65A72B90C95B2B0833584944CB5501DFDD8299",
           "keyAlias": "yqts",
           "keyPassword": "000000189B02C606DAC507E6A29146F2172F782BE1B047CE5E6FB2148085CBD94300B84206A4CA09",
           "signAlg": "SHA256withECDSA",
-          "profile": "D:/HM/Harmony/MuWan/ziyuan/zs/ts/muwants.p7b",
-          "certpath": "D:/HM/Harmony/MuWan/ziyuan/zs/ts/YQTS.cer"
+          "profile": "D:/Harmony/MuWan/ziyuan/zs/ts/muwants.p7b",
+          "certpath": "D:/Harmony/MuWan/ziyuan/zs/ts/YQTS.cer"
         }
       }
     ],

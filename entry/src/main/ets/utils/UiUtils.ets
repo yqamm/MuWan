@@ -43,9 +43,25 @@ export function IsApiVersion_26(): boolean {
   return deviceInfo.distributionOSApiVersion >= 260000;
 }
 
+/**
+ * 沉浸式系统材质是否真正可用：API >= 26 且设备支持 ImmersiveMaterial。
+ * 注意：在 API 26 但不支持的设备上设置系统材质无效果，且会清空组件已设置的 backgroundColor，
+ * 必须用本方法判断后再启用材质，否则会出现"背景不可见"。
+ */
+export function isImmersiveMaterialUsable(): boolean {
+  if (!IsApiVersion_26()) {
+    return false;
+  }
+  try {
+    return uiMaterial.isImmersiveMaterialSupported();
+  } catch (e) {
+    return false;
+  }
+}
+
 /** THICK 沉浸式材质（bindMenu 菜单用）；API < 26 时返回 undefined，低版本设备不构造材质对象、不会闪退 */
 export function thickImmersiveMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-  return IsApiVersion_26()
+  return isImmersiveMaterialUsable()
     ? new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.THICK })
     : undefined;
 }

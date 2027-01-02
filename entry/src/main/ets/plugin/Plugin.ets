@@ -178,7 +178,8 @@ class PluginMethods {
     // 2. 缓存播放
     const mediaCache = MediaCache.getMediaCache(musicItem);
     const pluginCacheControl = this.plugin.cacheControl();
-    if (mediaCache !== null) {
+    // 直链缓存带 TTL 与插件 hash 校验：过期/插件已更新则视为未命中，重新向插件取链
+    if (mediaCache !== null && MediaCache.isSourceCacheValid(musicItem, this.plugin.hash)) {
       const cachedSource = mediaCache.source[quality];
       if (cachedSource !== undefined && cachedSource.url.length > 0 &&
         (pluginCacheControl === CacheControl.Cache ||
@@ -281,7 +282,7 @@ class PluginMethods {
           realItem = musicItem.clone();
         }
         realItem.source[quality] = cacheSource;
-        MediaCache.setMediaCache(realItem);
+        MediaCache.setMediaCache(realItem, this.plugin.hash);
       }
       return src;
     } catch (e) {

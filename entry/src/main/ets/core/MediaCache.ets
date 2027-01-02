@@ -22,9 +22,19 @@ class MediaCacheEntry {
   cachedLyricTrans: string = '';
   /** 遗留 lyric 字段是否存在（RN getLyric 依赖 musicItemCache?.lyric 的 truthy 判断） */
   hasLyricField: boolean = false;
+  /** 音源缓存写入时间（用于直链 TTL 校验） */
+  savedAt: number = 0;
+  /** 音源缓存对应的插件脚本 hash（插件更新后自动失效） */
+  pluginHash: string = '';
 
   toRecord(): JsonRecord {
     const rec: JsonRecord = { 'item': this.musicItem.toPersistRecord() };
+    if (this.savedAt > 0) {
+      rec['savedAt'] = this.savedAt;
+    }
+    if (this.pluginHash.length > 0) {
+      rec['pluginHash'] = this.pluginHash;
+    }
     if (this.localLyricPath.length > 0 || this.localLyricTransPath.length > 0) {
       const localLyric: JsonRecord = {};
       if (this.localLyricPath.length > 0) {
@@ -66,6 +76,8 @@ class MediaCacheEntry {
       e.cachedLyricTrans = JsonUtil.recStr(lyric, 'translation');
     }
     e.hasLyricField = rec['lyric'] !== undefined && rec['lyric'] !== null;
+    e.savedAt = JsonUtil.recNum(rec, 'savedAt', 0);
+    e.pluginHash = JsonUtil.recStr(rec, 'pluginHash');
     return e;
   }
 
@@ -112,12 +124,40 @@ export class MediaCache {
     return entry === null ? null : entry.musicItem;
   }
 
-  static setMediaCache(item: MusicItem): void {
+  /** 音源直链缓存有效期（超过后播放时重新向插件取链） */
+  private static readonly SOURCE_CACHE_TTL_MS: number = 15 * 60 * 1000;
+
+  /** 音源缓存是否仍然有效：未过期且插件脚本指纹未变化（旧缓存无元数据视为无效） */
+  static isSourceCacheValid(item: MusicItem, pluginHash: string): boolean {
+    const raw = MediaCache.store().get(MediaCache.keyOf(item));
+    if (raw.length === 0) {
+      return false;
+    }
+    const rec = JsonUtil.parseRecord(raw);
+    if (rec === null) {
+      return false;
+    }
+    const entry = MediaCacheEntry.fromRecord(rec);
+    if (entry === null || entry.savedAt <= 0) {
+      return false;
+    }
+    if (Date.now() - entry.savedAt > MediaCache.SOURCE_CACHE_TTL_MS) {
+      return false;
+    }
+    if (entry.pluginHash.length > 0 && pluginHash.length > 0 && entry.pluginHash !== pluginHash) {
+      return false;
+    }
+    return true;
+  }
+
+  static setMediaCache(item: MusicItem, pluginHash: string = ''): void {
     try {
       const store = MediaCache.store();
       const key = MediaCache.keyOf(item);
       const entry = new MediaCacheEntry();
       entry.musicItem = item;
+      entry.savedAt = Date.now();
+      entry.pluginHash = pluginHash;
       // 读取旧缓存，保留歌词缓存信息（对应 RN 的 {...musicItem, ...mediaCache} 合并语义）
       const oldRaw = store.get(key);
       if (oldRaw.length > 0) {

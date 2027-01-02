@@ -3,6 +3,7 @@ import { PathConst } from '../common/PathConst';
 import { FileUtils } from '../utils/FileUtils';
 import { appConfig } from '../core/AppConfig';
 import { pluginManager } from './PluginManager';
+import { CryptoUtil } from '../utils/CryptoUtil';
 
 /** 本地批量导入结果 */
 export class LocalImportSummary {
@@ -19,15 +20,22 @@ export class PluginImport {
   static async installLocalJsFiles(uris: Array<string>): Promise<LocalImportSummary> {
     const summary = new LocalImportSummary();
     for (const uri of uris) {
-      const destPath = PathConst.cachePath + 'plugin_import_' + Date.now().toString() + '.js';
+      const destPath = PathConst.cachePath + 'plugin_import_' + CryptoUtil.nanoid() + '.js';
       try {
         const src = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-        const dst = fs.openSync(destPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-        fs.copyFileSync(src.fd, dst.fd);
-        fs.closeSync(src);
-        fs.closeSync(dst);
+        try {
+          const dst = fs.openSync(destPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+          try {
+            fs.copyFileSync(src.fd, dst.fd);
+          } finally {
+            fs.closeSync(dst);
+          }
+        } finally {
+          fs.closeSync(src);
+        }
       } catch (error) {
         summary.failed++;
+        summary.lastMessage = error instanceof Error ? error.message : '读取文件失败';
         continue;
       }
       try {
@@ -40,6 +48,9 @@ export class PluginImport {
         }
       } catch (e) {
         summary.failed++;
+      } finally {
+        // 导入完成后清理缓存临时文件，避免长期堆积
+        FileUtils.unlink(destPath);
       }
     }
     return summary;

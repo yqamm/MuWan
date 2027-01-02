@@ -23,8 +23,8 @@ import { ArtistDataSource } from '../common/model/ArtistDataSource';
 import { SheetDataSource } from '../common/model/SheetDataSource';
 import { appState } from '../entryability/AppState';
 import { MediaUtils } from '../utils/MediaUtils';
-import { CommonSearch, ListLoadingRow, ListEndRow, MenuItemParams, CommonBlur } from '../view/CommonCom';
-import { MenuUtils } from '../utils/MenuUtils';
+import { CommonSearch, ListLoadingRow, ListEndRow, CommonBlur } from '../view/CommonCom';
+import { MenuOptionEntry, OptionsMenuBuilder } from '../view/OptionsMenu';
 import { showUiToast, formatDuration, formatArtistStats, thickImmersiveMaterial } from '../utils/UiUtils';
 import { KVStore } from '../infra/KVStore';
 import { JsonUtil } from '../utils/JsonUtil';
@@ -60,6 +60,8 @@ export struct SearchPage {
   @Local resultCount: number = 0;
   @Local pluginNames: Array<string> = [];
   @Local selectedPluginIndex: number = 0;
+  // 音源筛选系统菜单开关（右上角 sx 图标）
+  @Local showSourceMenu: boolean = false;
   /** 选中的插件名（空 = 全部）：按名称跨分类保持选中，避免分类切换后插件列表变化导致选源跳回「全部」 */
   private selectedPluginName: string = '';
   /** 单项操作悬浮弹窗（由被长按/点三点的结果行作为宿主弹出） */
@@ -1074,12 +1076,19 @@ export struct SearchPage {
           }
         })
 
-        // 音源筛选菜单锚点（隐藏组件，仅用于 openMenu 定位，位于标题栏右上角按钮下方）
+        // 音源筛选菜单锚点（隐藏组件，仅用于 bindMenu 定位，位于标题栏右上角按钮下方）
         Row({ space: 12 }) {
           Column()
             .id(FILTER_ANCHOR_ID)
             .width(24)
             .height(24)
+            .bindMenu(this.showSourceMenu, this.sourceMenu, {
+              placement: Placement.BottomRight,
+              systemMaterial: thickImmersiveMaterial(),
+              onDisappear: (): void => {
+                this.showSourceMenu = false;
+              }
+            })
         }
         .width('100%')
         .justifyContent(FlexAlign.End)
@@ -1136,24 +1145,30 @@ export struct SearchPage {
     return [filter];
   }
 
+  /** 音源筛选系统菜单数据源（当前源带勾选标记） */
+  private sourceMenuEntries(): Array<MenuOptionEntry> {
+    const entries: Array<MenuOptionEntry> = [];
+    for (let i = 0; i < this.pluginNames.length; i++) {
+      entries.push(new MenuOptionEntry(i.toString(), this.pluginNames[i], i === this.selectedPluginIndex));
+    }
+    return entries;
+  }
+
+  /** 音源筛选系统菜单 */
+  @Builder
+  private sourceMenu(): void {
+    OptionsMenuBuilder(this.sourceMenuEntries(), (value: string): void => {
+      this.onSelectPlugin(parseInt(value, 10));
+    })
+  }
+
   /** 打开音源筛选菜单（替代原顶部插件标签条） */
   private openSourceFilterMenu(): void {
     if (this.pluginNames.length === 0) {
       this.showToast('无可用音乐插件，请先在「插件」中安装并启用');
       return;
     }
-    const items: Array<MenuItemParams> = [];
-    for (let i = 0; i < this.pluginNames.length; i++) {
-      const index = i;
-      const item = new MenuItemParams();
-      item.label = index === this.selectedPluginIndex ? this.pluginNames[index] + ' ✓' : this.pluginNames[index];
-      item.onAction = (): void => {
-        this.onSelectPlugin(index);
-      };
-      items.push(item);
-    }
-    MenuUtils.Open(this.getUIContext(), FILTER_ANCHOR_ID, items,
-      { placement: Placement.BottomRight, systemMaterial: thickImmersiveMaterial() });
+    this.showSourceMenu = true;
   }
 
   /** 搜索联想面板：直接展示实时搜到的 6 首歌曲（封面 + 歌名 + 歌手），点一条即按该歌名搜索 */

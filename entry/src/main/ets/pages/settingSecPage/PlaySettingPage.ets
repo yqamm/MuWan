@@ -23,6 +23,8 @@ export struct PlaySettingPage {
   @Local notInterrupt: boolean = appConfig.getNotInterrupt();
   @Local autoStopWhenError: boolean = appConfig.getAutoStopWhenError();
   @Local tryChangeSource: boolean = appConfig.getTryChangeSourceWhenPlayFail();
+  /** 播放失败换源超时 10s 自动跳过（默认开启） */
+  @Local skipOnSourceSwitchTimeout: boolean = appConfig.getSkipOnSourceSwitchTimeout();
   @Local autoSearchLyric: boolean = appConfig.getLyricAutoSearchLyric();
   /** 桌面歌词开关（与播放页「更多」同一状态源 floatLyricManager） */
   @Local floatLyricOn: boolean = floatLyricManager.enabled;
@@ -173,6 +175,16 @@ export struct PlaySettingPage {
                 this.tryChangeSource, (isOn: boolean): void => {
                   this.tryChangeSource = isOn;
                   appConfig.setConfig(ConfigKeys.TRY_CHANGE_SOURCE_WHEN_PLAY_FAIL, isOn);
+                })
+
+              Divider()
+                .DividerStyle()
+
+              // 换源超过 10s 仍未成功则自动跳下一首，避免长时间卡在"正在加载"
+              this.ToggleRowBuilder('换源超时自动跳过',
+                this.skipOnSourceSwitchTimeout, (isOn: boolean): void => {
+                  this.skipOnSourceSwitchTimeout = isOn;
+                  appConfig.setConfig(ConfigKeys.SKIP_ON_SOURCE_SWITCH_TIMEOUT, isOn);
                 })
             }
             .width('100%')

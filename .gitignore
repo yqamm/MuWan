@@ -22,3 +22,5 @@
 # 一次性临时分析工具
 /ArrowCheck.java
 /DiffCheck.java
+/.acl-recovery
+/.cache

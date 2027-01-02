@@ -358,7 +358,7 @@
     'crypto-js': window.CryptoJS,
     'dayjs': window.dayjs,
     'big-integer': window.bigInt,
-    'qs': window.qs,
+    'qs': window.qs || window.Qs,
     'he': window.he,
     'cheerio': window.__mfCheerio,
     'webdav': window.__mfWebdav,
@@ -421,7 +421,7 @@
 
   // ---------- axios 对齐 RN 默认配置 ----------
   if (window.axios) {
-    window.axios.defaults.timeout = 2000;
+    window.axios.defaults.timeout = 8000;
     window.axios.interceptors.response.use(function (response) {
       // 统一 set-cookie 格式（对齐 RN：单元素数组时按逗号拆分）
       var setCookie = response.headers && response.headers['set-cookie'];
@@ -482,9 +482,8 @@
       };
 
       var moduleShim = { exports: {} };
-      // 对齐 RN：Function('use strict'; return function(require, __musicfree_require, module, exports, console, env, URL, process){...})
+      // 插件脚本不套 "use strict"：部分社区插件含八进制字面量/隐式全局，严格模式下直接解析失败
       var factory = Function(
-        '"use strict";\n' +
         'return function(require, __musicfree_require, module, exports, console, env, URL, process) {\n' +
         funcCode + '\n' +
         '};'

@@ -26,6 +26,8 @@ export class ConfigKeys {
   static readonly IGNORE_PLUGIN_APP_VERSION = 'basic.ignorePluginAppVersion';
   static readonly LAZY_LOAD_PLUGIN = 'basic.lazyLoadPlugin';
   static readonly TRY_CHANGE_SOURCE_WHEN_PLAY_FAIL = 'basic.tryChangeSourceWhenPlayFail';
+  /** 播放失败换源超时自动跳过（默认开启） */
+  static readonly SKIP_ON_SOURCE_SWITCH_TIMEOUT = 'basic.skipOnSourceSwitchTimeout';
   static readonly LYRIC_AUTO_SEARCH_LYRIC = 'lyric.autoSearchLyric';
   static readonly LYRIC_FONT_SIZE = 'lyric.fontSize';
   /** 歌词字号档位（5 档：0 极小 / 1 小 / 2 标准 / 3 大 / 4 极大） */
@@ -277,6 +279,11 @@ export class AppConfig {
 
   getTryChangeSourceWhenPlayFail(): boolean {
     return this.getBoolean(ConfigKeys.TRY_CHANGE_SOURCE_WHEN_PLAY_FAIL, true);
+  }
+
+  /** 播放失败换源超时自动跳过（默认开启）：换源超过 10s 仍无法播放则自动跳下一首 */
+  getSkipOnSourceSwitchTimeout(): boolean {
+    return this.getBoolean(ConfigKeys.SKIP_ON_SOURCE_SWITCH_TIMEOUT, true);
   }
 
   getLyricAutoSearchLyric(): boolean {

@@ -1,6 +1,7 @@
 import { DialogManager } from '../../utils/DialogUtils';
 import { MusicItem } from '../../common/model/MediaTypes';
 import { trackPlayer } from '../../core/TrackPlayer';
+import { SourceHealthStore } from '../../core/SourceHealthStore';
 
 /** 「更换音源」弹窗内容：打开即并发搜索可用音源（加载动画），完成后显示插件选择列表 */
 @ComponentV2
@@ -16,7 +17,7 @@ export struct ChangeSourceDialogContent {
       this.loading = false;
       return;
     }
-    trackPlayer.searchAlternateSources(item).then((results: Array<MusicItem>): void => {
+    trackPlayer.searchAlternateSourcesWithAll(item).then((results: Array<MusicItem>): void => {
       if (!this.alive) {
         return;
       }
@@ -69,12 +70,13 @@ export struct ChangeSourceDialogContent {
                 .fontColor([index === this.selectedIndex
                   ? $r('sys.color.icon_primary') : $r('sys.color.icon_tertiary')])
               Column({ space: 2 }) {
-                Text(candidate.platform)
+                Text(candidate.platform + SourceHealthStore.statusSuffix(candidate.platform))
                   .fontSize(15)
                   .fontColor($r('sys.color.font_primary'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(candidate.title + ' - ' + candidate.artist)
+                Text(candidate.title + ' - ' + candidate.artist +
+                  (candidate.extras['__fallback_match'] === '1' ? '（未搜到匹配，按原歌曲信息尝试）' : ''))
                   .fontSize(12)
                   .fontColor($r('sys.color.font_tertiary'))
                   .maxLines(1)

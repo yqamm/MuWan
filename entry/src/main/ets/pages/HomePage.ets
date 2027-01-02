@@ -1,7 +1,8 @@
 import { TimeTipUtils } from '../utils/TimeTipUtils'
 import { CommonNav, titleBarOf } from '../view/CommonNav'
 import { HdsNavigationMenuItemOptions } from '@kit.UIDesignKit';
-import { CommonLoading, CommonNull, SheetCard, TopListBanner, MenuItemParams } from '../view/CommonCom';
+import { CommonLoading, CommonNull, SheetCard, TopListBanner } from '../view/CommonCom';
+import { MenuOptionEntry, OptionsMenuBuilder } from '../view/OptionsMenu';
 import { NavPathUtils } from '../utils/NavPathUtils';
 import { BarScrollHelper, IsApiVersion_24 } from '../utils/BarScrollHelper';
 import { SheetGroupItem, SheetItem, MediaTag, PageResult } from '../common/model/SheetTypes';
@@ -15,7 +16,6 @@ import { Plugin } from '../plugin/Plugin';
 import { pluginManager } from '../plugin/PluginManager';
 import { PluginAbility } from '../common/Consts';
 import { moodMode } from '../core/MoodMode';
-import { MenuUtils } from '../utils/MenuUtils';
 import { sheetGridColumns, useSidebarLayout } from '../utils/BreakpointUtils';
 import { showUiToast, thickImmersiveMaterial } from '../utils/UiUtils';
 
@@ -42,6 +42,8 @@ export struct HomePage{
   @Local recommendSheets: Array<SheetItem> = [];
   // 首页当前使用的插件（用户通过右上角菜单选择）
   @Local homePluginName: string = '';
+  // 榜单音源系统菜单开关（右上角筛选图标）
+  @Local showSourceMenu: boolean = false;
 
   private scroller: Scroller = new Scroller();
   private recommendPlugin: Plugin | null = null;
@@ -129,12 +131,19 @@ export struct HomePage{
           return { offsetRemain: offset }
         })
 
-        // 榜单来源筛选菜单锚点（隐藏组件，仅用于 openMenu 定位，位于标题栏右上角按钮下方）
+        // 榜单来源筛选菜单锚点（隐藏组件，仅用于 bindMenu 定位，位于标题栏右上角按钮下方）
         Row({ space: 12 }) {
           Column()
             .id(HOME_MENU_ANCHOR_ID)
             .width(24)
             .height(24)
+            .bindMenu(this.showSourceMenu, this.sourceMenu, {
+              placement: Placement.BottomRight,
+              systemMaterial: thickImmersiveMaterial(),
+              onDisappear: (): void => {
+                this.showSourceMenu = false;
+              }
+            })
         }
         .width('100%')
         .justifyContent(FlexAlign.End)
@@ -325,40 +334,38 @@ export struct HomePage{
     this.applyTagSheets(index);
   }
 
-  /** 弹出榜单来源筛选菜单（sx 图标：调整榜单使用的音源，当前源带勾选标记） */
-  private openTopListSourceMenu(): void {
+  /** 榜单来源候选项（系统菜单数据源，当前源带勾选标记） */
+  private topListSourceEntries(): Array<MenuOptionEntry> {
     const candidates = pluginManager.getSortedPluginsWithAbility(PluginAbility.GetTopLists);
-    if (candidates.length === 0) {
+    let selectedName = this.homePluginName;
+    if (selectedName.length === 0) {
+      selectedName = candidates.length > 0 ? candidates[0].name : '';
+    }
+    const entries: Array<MenuOptionEntry> = [];
+    for (const p of candidates) {
+      entries.push(new MenuOptionEntry(p.name, p.name, p.name === selectedName));
+    }
+    return entries;
+  }
+
+  /** 榜单来源系统菜单（sx 图标：调整榜单使用的音源） */
+  @Builder
+  private sourceMenu(): void {
+    OptionsMenuBuilder(this.topListSourceEntries(), (name: string): void => {
+      if (this.homePluginName !== name) {
+        this.homePluginName = name;
+        this.refreshHome();
+      }
+    })
+  }
+
+  /** 点击榜单来源筛选图标：无候选源时提示，否则打开系统菜单 */
+  private openTopListSourceMenu(): void {
+    if (pluginManager.getSortedPluginsWithAbility(PluginAbility.GetTopLists).length === 0) {
       this.showToast('暂无支持榜单的音源');
       return;
     }
-    // 当前生效的榜单音源（未选择时为第一个）
-    let selectedName = this.topListPluginName;
-    if (selectedName.length === 0) {
-      selectedName = candidates[0].name;
-    }
-    const items: Array<MenuItemParams> = [];
-    for (const p of candidates) {
-      const item = new MenuItemParams();
-      if (p.name === selectedName) {
-        item.icon = $r('sys.symbol.checkmark');
-      }
-      item.label = p.name;
-      const name = p.name;
-      item.onAction = (): void => {
-        MenuUtils.Dismiss();
-        if (this.homePluginName !== name) {
-          this.homePluginName = name;
-          this.refreshHome();
-        }
-      };
-      items.push(item);
-    }
-    MenuUtils.Open(this.getUIContext(), HOME_MENU_ANCHOR_ID, items, {
-      placement: Placement.BottomRight,
-      offset: { x: 0, y: -45 },
-      systemMaterial: thickImmersiveMaterial(),
-    });
+    this.showSourceMenu = true;
   }
 
   /** titleBar 菜单按钮：搜索 + 榜单来源筛选（筛选图标置于搜索右侧） */

@@ -3,6 +3,14 @@
 <head>
 <meta charset="utf-8">
 <title>JS Engine</title>
+<!-- 第三方库：与 plugin_host.html 保持一致，供 require('dayjs'/'qs'/'cheerio'/'he'/'big-integer'/'webdav'/'crypto-js') 使用 -->
+<script src="libs/crypto-js.min.js"></script>
+<script src="libs/dayjs.min.js"></script>
+<script src="libs/qs.js"></script>
+<script src="libs/he.js"></script>
+<script src="libs/big-integer.min.js"></script>
+<script src="libs/cheerio.iife.js"></script>
+<script src="libs/webdav.iife.js"></script>
 </head>
 <body>
 <script>
@@ -521,8 +529,12 @@ var crypto = {
       }
     };
   },
-  // key/iv 按字节处理（兼容随机的 16 字节 iv）；明文/密文统一 UTF-8，避免中文截断
-  aesEncrypt: function (str, key, iv, mode, cipher) {
+  // LX 规范签名 aesEncrypt(buffer, mode, key, iv) → Uint8Array；兼容旧的 (str, key, iv, mode, cipher)
+  aesEncrypt: function (a, b, c, d, e) {
+    if (typeof b === 'string' && /^(aes-)?(128|192|256)?-?(cbc|ecb)$/i.test(b)) {
+      return __lxAesEncrypt(a, b, c, d);
+    }
+    var str = a, key = b, iv = c, mode = d, cipher = e;
     var m = (mode || '').toUpperCase() || (cipher || '').toUpperCase();
     var b64 = /BASE64|B64/i.test(String(cipher)) || /BASE64|B64/i.test(String(mode));
     var inputStr = typeof str === 'string' ? str : String(str);
@@ -548,14 +560,166 @@ var crypto = {
     var out = __latinToBytes(dec);
     return __bytesToUtf8(out);
   },
+  // LX 规范：返回 Uint8Array
   randomBytes: function (size) {
-    var s = '';
-    for (var i = 0; i < size; i++) s += String.fromCharCode(Math.floor(Math.random() * 256));
-    return s;
+    var out = new Uint8Array(size);
+    for (var i = 0; i < size; i++) out[i] = Math.floor(Math.random() * 256);
+    return out;
   },
+  // LX 规范：rsaEncrypt(buffer, key) → Uint8Array（NoPadding）
+  rsaEncrypt: function (buffer, key) { return __lxRsaEncrypt(buffer, key); },
   hexToBytes: function (hex) { return __bytesToLatin(__hexToBytes(hex)); },
   bytesToHex: function (s) { return __bytesToHex(__latinToBytes(String(s))); }
 };
+
+/* ---------------- LX Music 工具兼容层（v1 全局 buffer/crypto/zlib，v3 lx.utils） ----------------
+ * 规范：utils.crypto.aesEncrypt(buffer, mode, key, iv) / rsaEncrypt(buffer, key) / randomBytes(size) / md5(str)
+ *       utils.buffer.from(input, encoding) / bufToString(buf, format)
+ *       utils.zlib.inflate(buf) / deflate(data)
+ * ---------------- */
+function __lxBytes(x) {
+  if (x === undefined || x === null) return [];
+  if (typeof x === 'string') return __utf8ToBytes(x);
+  if (x instanceof ArrayBuffer) return Array.prototype.slice.call(new Uint8Array(x));
+  if (ArrayBuffer.isView(x)) return Array.prototype.slice.call(new Uint8Array(x.buffer, x.byteOffset, x.byteLength));
+  if (Array.isArray(x)) { var a = []; for (var i = 0; i < x.length; i++) a.push(x[i] & 255); return a; }
+  if (typeof x === 'object' && typeof x.length === 'number') { var b = []; for (var j = 0; j < x.length; j++) b.push(x[j] & 255); return b; }
+  return [];
+}
+
+var lxBuffer = {
+  from: function (input, encoding) {
+    if (typeof input === 'string') {
+      var enc = String(encoding || '').toLowerCase();
+      if (enc === 'base64') return new Uint8Array(Base64.decode(input));
+      if (enc === 'hex') return new Uint8Array(__hexToBytes(input));
+      return new Uint8Array(__utf8ToBytes(input));
+    }
+    return new Uint8Array(__lxBytes(input));
+  },
+  bufToString: function (buf, format) {
+    var f = String(format || 'utf8').toLowerCase();
+    var bytes = __lxBytes(buf);
+    if (f === 'binary') return buf;
+    if (f === 'hex') return __bytesToHex(bytes);
+    if (f === 'base64') return Base64.encode(bytes);
+    return __bytesToUtf8(bytes);
+  }
+};
+
+function __lxAesEncrypt(buffer, mode, key, iv) {
+  var m = String(mode || '').toLowerCase();
+  var isCbc = m.indexOf('cbc') >= 0;
+  var data = __lxBytes(buffer);
+  var keyBytes = __lxBytes(key);
+  var ivBytes = __lxBytes(iv);
+  if (isCbc) {
+    var enc = AES.encrypt(__bytesToLatin(data), __bytesToLatin(keyBytes), __bytesToLatin(ivBytes), 'CBC');
+    return new Uint8Array(__latinToBytes(enc));
+  }
+  // LX 的 aes-128-ecb 为 NoPadding：AES.crypt 恒做 PKCS7 填充，去掉补块还原
+  var aligned = data.slice(0, data.length - (data.length % 16));
+  var enc2 = AES.encrypt(__bytesToLatin(aligned), __bytesToLatin(keyBytes), '', 'ECB');
+  var out = __latinToBytes(enc2);
+  return new Uint8Array(out.slice(0, aligned.length));
+}
+
+function __lxDerLen(bytes, pos) {
+  var b = bytes[pos];
+  if (b < 0x80) return { len: b, next: pos + 1 };
+  var n = b & 0x7f, len = 0;
+  for (var i = 0; i < n; i++) len = (len << 8) | bytes[pos + 1 + i];
+  return { len: len, next: pos + 1 + n };
+}
+function __lxDerKids(bytes, start, end) {
+  var out = [], p = start;
+  while (p < end) {
+    var tag = bytes[p];
+    var l = __lxDerLen(bytes, p + 1);
+    var cs = l.next, ce = cs + l.len;
+    out.push({ tag: tag, start: cs, end: ce });
+    p = ce;
+  }
+  return out;
+}
+function __lxBigFromBytes(bytes) {
+  var hex = __bytesToHex(bytes);
+  return BigInt('0x' + (hex.length > 0 ? hex : '0'));
+}
+function __lxBigToBytes(n, len) {
+  var hex = n.toString(16);
+  if (hex.length % 2) hex = '0' + hex;
+  while (hex.length < len * 2) hex = '0' + hex;
+  var arr = __hexToBytes(hex);
+  return arr.slice(arr.length - len);
+}
+function __lxRsaEncrypt(buffer, key) {
+  if (typeof key !== 'string') { log('rsaEncrypt: Invalid RSA key'); return new Uint8Array(0); }
+  try {
+    var k = key.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+    var der = Base64.decode(k);
+    var top = __lxDerKids(der, 0, der.length);
+    if (top.length === 0) return new Uint8Array(0);
+    var kids = __lxDerKids(der, top[0].start, top[0].end);
+    var nBytes = null, eBytes = null;
+    if (kids.length >= 2 && kids[0].tag === 0x02 && kids[1].tag === 0x02) {
+      nBytes = der.slice(kids[0].start, kids[0].end);
+      eBytes = der.slice(kids[1].start, kids[1].end);
+    } else {
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].tag === 0x03) {
+          var inner = der.slice(kids[i].start + 1, kids[i].end);
+          var innerKids = __lxDerKids(inner, 0, inner.length);
+          if (innerKids.length >= 2) {
+            nBytes = inner.slice(innerKids[0].start, innerKids[0].end);
+            eBytes = inner.slice(innerKids[1].start, innerKids[1].end);
+          }
+          break;
+        }
+      }
+    }
+    if (!nBytes || !eBytes) return new Uint8Array(0);
+    var n = __lxBigFromBytes(nBytes);
+    var e = __lxBigFromBytes(eBytes);
+    var msg = __lxBytes(buffer);
+    var mLen = nBytes.length;
+    while (msg.length > mLen) msg.shift();
+    var m = __lxBigFromBytes(msg);
+    if (m >= n) m = m % n;
+    var r = BigInt(1);
+    var base = m;
+    var exp = e;
+    while (exp > BigInt(0)) {
+      if ((exp & BigInt(1)) === BigInt(1)) r = (r * base) % n;
+      base = (base * base) % n;
+      exp = exp >> BigInt(1);
+    }
+    return new Uint8Array(__lxBigToBytes(r, mLen));
+  } catch (err) {
+    log('rsaEncrypt 失败: ' + String(err && err.message ? err.message : err));
+    return new Uint8Array(0);
+  }
+}
+
+var lxCrypto = {
+  aesEncrypt: function (buffer, mode, key, iv) { return __lxAesEncrypt(buffer, mode, key, iv); },
+  rsaEncrypt: function (buffer, key) { return __lxRsaEncrypt(buffer, key); },
+  randomBytes: function (size) {
+    var out = new Uint8Array(size || 0);
+    for (var i = 0; i < out.length; i++) out[i] = Math.floor(Math.random() * 256);
+    return out;
+  },
+  // 对齐 LX 官方 preload：md5 对 encodeURIComponent 后的字符串求值
+  md5: function (str) { return MD5(encodeURIComponent(String(str))); }
+};
+
+// LX v1 全局：buffer（小写，含 from/bufToString）
+var buffer = lxBuffer;
+window.buffer = lxBuffer;
+globalThis.buffer = lxBuffer;
+window.crypto = crypto;
+globalThis.crypto = crypto;
+
 
 /* ---------------- Node 兼容垫片（V2.1.6：让现代 LX 插件可运行） ----------------
  * 补齐 Buffer / zlib / process / setImmediate / url 等常见 Node 全局，
@@ -849,8 +1013,22 @@ var __v3State = {
 };
 var LX_EVENT_NAMES = {
   request: 'request',
-  inited: 'inited'
+  inited: 'inited',
+  updateAlert: 'updateAlert'
 };
+
+function __v3BuildForm(form) {
+  if (!form || typeof form !== 'object') return '';
+  var parts = [];
+  var keys = Object.keys(form);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    var v = form[k];
+    if (v === undefined || v === null) continue;
+    parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+  }
+  return parts.join('&');
+}
 
 function __v3Request(url, options, callback) {
   if (typeof options === 'function') {
@@ -863,11 +1041,15 @@ function __v3Request(url, options, callback) {
   try { headersJson = JSON.stringify(headers); } catch (e) {}
   var method = (options.method || 'GET').toUpperCase();
   var body = options.body;
+  if (body === undefined && options.form !== undefined) {
+    body = __v3BuildForm(options.form);
+  }
   var isObjBody = body !== undefined && body !== null && typeof body === 'object';
   var data = isObjBody ? JSON.stringify(body) : (body === undefined || body === null ? '' : String(body));
-  var timeout = options.timeout ? Number(options.timeout) : 0;
+  var timeout = options.timeout ? Math.min(Number(options.timeout), 60000) : 0;
   var ct = options.contentType || '';
   if (!ct && isObjBody) ct = 'application/json';
+  if (!ct && options.form !== undefined) ct = 'application/x-www-form-urlencoded';
   if (!ct && data) ct = 'application/x-www-form-urlencoded';
   var exec = (async function () {
     var result;
@@ -894,40 +1076,66 @@ function __v3Request(url, options, callback) {
   if (typeof callback === 'function') {
     exec.then(function (res) {
       if (res._error) {
-        callback(new Error(res.statusMessage || 'request failed'), null);
+        // 对齐 LX 官方回调签名：callback(err, resp, body)
+        callback(new Error(res.statusMessage || 'request failed'), null, null);
       } else {
-        callback(null, { statusCode: res.statusCode, headers: res.headers, body: res.body });
+        callback(null, {
+          statusCode: res.statusCode,
+          statusMessage: res.statusMessage || '',
+          headers: res.headers,
+          body: res.body
+        }, res.body);
       }
     }, function (err) {
-      callback(err, null);
+      callback(err, null, null);
     });
   }
-  return exec;
+  // 对齐 LX 官方：lx.request 返回取消函数而非 Promise
+  var aborted = false;
+  return function () {
+    if (!aborted) aborted = true;
+  };
 }
 
 function __v3On(name, cb) {
-  if (name !== LX_EVENT_NAMES.request) return;
+  if (Object.values(LX_EVENT_NAMES).indexOf(name) < 0) {
+    return Promise.reject(new Error('The event is not supported: ' + name));
+  }
+  if (name !== LX_EVENT_NAMES.request) {
+    return Promise.reject(new Error('The event is not supported: ' + name));
+  }
   var key = __v3State.currentPlugin;
-  if (!key) return;
+  if (!key) return Promise.resolve();
   if (!__v3State.plugins[key]) __v3State.plugins[key] = { handlers: [], sources: null };
   __v3State.plugins[key].handlers.push(cb);
+  return Promise.resolve();
 }
 
 function __v3Send(name, payload) {
-  if (name !== LX_EVENT_NAMES.inited) return;
+  if (Object.values(LX_EVENT_NAMES).indexOf(name) < 0) {
+    return Promise.reject(new Error('The event is not supported: ' + name));
+  }
+  if (name === LX_EVENT_NAMES.updateAlert) {
+    log('[updateAlert] ' + (payload && payload.log ? payload.log : ''));
+    return Promise.resolve();
+  }
+  if (name !== LX_EVENT_NAMES.inited) {
+    return Promise.resolve();
+  }
   var key = __v3State.currentPlugin;
   if (key && __v3State.plugins[key]) {
     __v3State.plugins[key].sources = payload ? payload.sources : null;
-    return;
+    return Promise.resolve();
   }
   var keys = Object.keys(__v3State.plugins);
   for (var i = keys.length - 1; i >= 0; i--) {
     var p = __v3State.plugins[keys[i]];
     if (p.handlers.length > 0 && p.sources === null) {
       p.sources = payload ? payload.sources : null;
-      return;
+      return Promise.resolve();
     }
   }
+  return Promise.resolve();
 }
 
 var __lx = {
@@ -939,14 +1147,15 @@ var __lx = {
   version: '2.0.0',
   currentScriptInfo: { name: '', description: '', version: '', author: '', homepage: '', rawScript: '' },
   utils: {
-    crypto: crypto,
+    crypto: lxCrypto,
+    buffer: lxBuffer,
+    zlib: { inflate: zlib.inflate, deflate: zlib.deflate },
     log: log,
     http: http,
     base64: Base64,
-    buffer: Buffer,
-    zlib: zlib,
-    randomBytes: crypto.randomBytes,
-    md5: crypto.md5,
+    // 兼容旧用法（平铺）
+    randomBytes: lxCrypto.randomBytes,
+    md5: lxCrypto.md5,
     sha1: crypto.sha1,
     sha256: crypto.sha256
   }
@@ -1272,7 +1481,11 @@ crypto.enc = {
 };
 
 function __requireShim(name) {
-  if (name === 'crypto' || name === 'crypto-js') return crypto;
+  if (name === 'crypto-js') {
+    if (typeof CryptoJS !== 'undefined') return CryptoJS;
+    return crypto;
+  }
+  if (name === 'crypto') return crypto;
   if (name === 'http' || name === 'https') return http;
   if (name === 'request') return request;
   if (name === 'log') return log;
@@ -1282,7 +1495,12 @@ function __requireShim(name) {
   if (name === 'url') return urlShim;
   if (name === 'path' || name === 'fs' || name === 'os') return {};
   if (name === 'axios') return axiosShim;
-  if (name === 'he') return heShim;
+  if (name === 'he') return (typeof he !== 'undefined') ? he : heShim;
+  if (name === 'dayjs') return (typeof dayjs !== 'undefined') ? dayjs : {};
+  if (name === 'qs') return (typeof Qs !== 'undefined') ? Qs : {};
+  if (name === 'big-integer') return (typeof bigInt !== 'undefined') ? bigInt : {};
+  if (name === 'cheerio') return (typeof cheerio !== 'undefined') ? cheerio : {};
+  if (name === 'webdav') return (typeof webdav !== 'undefined') ? webdav : {};
   log('未知模块 require: ' + name);
   return {};
 }
@@ -1306,8 +1524,19 @@ function __loadPlugin(name, src) {
     var fn = new Function('module', 'exports', 'require', 'log', src);
     fn(mod, mod.exports, __requireShim, log);
     var obj = mod.exports;
-    if (obj && typeof obj === 'object' && typeof obj.search === 'function') {
-      window.__plugins[name] = __wrapMusicFreeIfNeeded(obj, name);
+    if (obj && typeof obj === 'object' &&
+      (typeof obj.search === 'function' || typeof obj.getMusicUrl === 'function' ||
+        typeof obj.getMusicInfo === 'function' || typeof obj.getMediaSource === 'function')) {
+      if (typeof obj.search === 'function') {
+        window.__plugins[name] = __wrapMusicFreeIfNeeded(obj, name);
+      } else {
+        // LX v1 原生脚本（仅导出 getMusicUrl/getMusicInfo 等，没有 search）
+        if (typeof obj.getMusicUrl !== 'function') {
+          var v1GetUrl = typeof obj.getMusicInfo === 'function' ? obj.getMusicInfo : obj.getMediaSource;
+          obj.getMusicUrl = function (songInfo, quality) { return v1GetUrl.call(obj, songInfo, quality); };
+        }
+        window.__plugins[name] = obj;
+      }
       return true;
     }
     if (typeof obj === 'function') {

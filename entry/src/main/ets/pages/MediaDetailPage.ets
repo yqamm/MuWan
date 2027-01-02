@@ -837,7 +837,7 @@ export struct MediaDetailPage {
       this.batchChangeProgress = '换源中 ' + (i + 1).toString() + '/' + targets.length.toString();
       try {
         const candidates = await trackPlayer.searchAlternateSources(item);
-        const best = candidates.length > 0 ? candidates[0] : null;
+        const best: MusicItem | null = candidates.length > 0 ? candidates[0] : null;
         if (best !== null) {
           const inQueue = trackPlayer.replaceInQueue(item, best);
           const saved = musicSheet.replaceMusicEverywhere(item, best);

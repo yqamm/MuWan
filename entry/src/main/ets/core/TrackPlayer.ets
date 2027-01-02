@@ -1,6 +1,6 @@
 import { EventEmitter, EventListenerFn } from '../common/EventBus';
 import { JsonUtil, JsonRecord } from '../utils/JsonUtil';
-import { MusicRepeatMode, MAX_PLAYLIST_SIZE, LOCAL_PLUGIN_PLATFORM, CacheControl, LX_IMPORT_PLATFORM } from '../common/Consts';
+import { MusicRepeatMode, MAX_PLAYLIST_SIZE, LOCAL_PLUGIN_PLATFORM, CLOUD_PLUGIN_PLATFORM, CacheControl, LX_IMPORT_PLATFORM } from '../common/Consts';
 import { MusicItem, MediaSource, QualityKey } from '../common/model/MediaTypes';
 import { MediaUtils } from '../utils/MediaUtils';
 import { MediaIndexMap } from '../utils/MediaIndexMap';
@@ -27,6 +27,10 @@ import { audioCacheProxy } from './AudioCacheProxy';
 import { listeningLevel } from '../utils/ListeningLevel';
 import { ContextHolder } from '../common/ContextHolder';
 import { showUiToast } from '../utils/UiUtils';
+import { PreferredSourceStore } from './PreferredSourceStore';
+import { SourceHealthStore } from './SourceHealthStore';
+import { SourceFailure, SourceFailureKind } from '../common/SourceFailure';
+import { PluginDiagnostics } from '../utils/PluginDiagnostics';
 
 /** 播放失败原因 */
 export class PlayFailReason {
@@ -120,6 +124,12 @@ export class TrackPlayer {
   private handlingPlayFail: boolean = false;
   /** 自动换源递归深度（拉源失败时先尝试自动换源，最多 2 层，避免无限递归） */
   private autoSwitchDepth: number = 0;
+  /** 换源候选链进行中标记：链路内部尝试新音源时不再触发嵌套自动换源 */
+  private autoSwitchChain: boolean = false;
+  /** 换源超时自动跳过：当前拉源任务的超时守卫定时器（仅设定了"换源超时自动跳过"时启用） */
+  private sourceSwitchTimer: number = -1;
+  /** 换源超时守卫对应的歌曲，超时回调时校验"仍是这首歌在加载"才跳过，避免误跳 */
+  private sourceSwitchGuardMusic: MusicItem | null = null;
   private progressTimer: number = -1;
   /** 上次进度落盘时间（节流用） */
   private lastProgressPersistAt: number = 0;
@@ -579,8 +589,9 @@ export class TrackPlayer {
       // 4. 更新当前音乐
       this.setCurrentMusic(musicItem);
 
-      // 4.1 切歌拉源中：通知 UI 播放键转圈
+      // 4.1 切歌拉源中：通知 UI 播放键转圈 + 启动换源超时守卫
       this.setSourceLoadingInternal(true);
+      this.armSourceSwitchTimer(musicItem);
 
       // 4.2 切歌：立即停掉旧源，避免网络拉源期间上一首继续出声；
       //     不 await —— pause 与拉源并行（网络源 pause 状态迁移耗时，
@@ -591,22 +602,71 @@ export class TrackPlayer {
         : Promise.resolve();
 
       // 5. 获取音源
-      const plugin = pluginManager.getByName(musicItem.platform);
       const qualityOrder = Qualities.getQualityOrder(
         appConfig.getDefaultPlayQuality(),
         appConfig.getPlayQualityOrder(),
       );
       let source: MediaSource | null = null;
+      let plugin = pluginManager.getByName(musicItem.platform);
+      if (plugin === null && musicItem.platform !== LOCAL_PLUGIN_PLATFORM &&
+        musicItem.platform !== LX_IMPORT_PLATFORM && MediaUtils.getLocalPath(musicItem) === null) {
+        // 歌单里记录的音源插件已不存在（插件被删/改名/文件损坏）：旧缓存 url 不可信，
+        // 直接按「拉源失败」处理，交给下方自动换源候选链重新匹配当前可用插件
+        Log.warn('播放：未找到音源插件 platform=' + musicItem.platform + ' title=' + musicItem.title);
+        PluginDiagnostics.failure(musicItem.platform, 'play', SourceFailureKind.SOURCE_DISABLED,
+          '插件不存在，触发自动换源', musicItem.title);
+        throw new Error(PlayFailReason.INVALID_SOURCE);
+      }
+
+      // 5.P 音源偏好（软偏好）：优先复用近期稳定的音源（按「标题|歌手」识别同一首歌）。
+      // 当前条目的 platform 可能因重新搜索/歌单刷新而变回默认源，此时仍优先用偏好源拉流；
+      // 该源失效（拉不到 URL）时记失败并回落到下面的缓存/插件默认流程，不再永久绑定。
+      let preferredTriedPlatform: string = '';
+      if (musicItem.platform !== LOCAL_PLUGIN_PLATFORM) {
+        const preferred = PreferredSourceStore.getPreferred(musicItem);
+        if (preferred !== null && !MediaUtils.isSameMediaItem(preferred, musicItem)) {
+          const preferredPlugin = pluginManager.getByName(preferred.platform);
+          if (preferredPlugin !== null) {
+            preferredTriedPlatform = preferred.platform;
+            for (const quality of qualityOrder) {
+              if (!this.isCurrentMusic(musicItem)) {
+                return;
+              }
+              let ps: MediaSource | null = null;
+              try {
+                ps = await preferredPlugin.methods.getMediaSource(preferred, quality);
+              } catch (e) {
+                ps = null;
+              }
+              if (ps !== null && ps.url.length > 0) {
+                plugin = preferredPlugin;
+                source = ps;
+                this.setQualityInternal(quality);
+                Log.debug('复用偏好源: ' + musicItem.title + ' → ' + preferred.platform);
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (preferredTriedPlatform.length > 0 && source === null) {
+        PreferredSourceStore.recordPlayResult(musicItem, preferredTriedPlatform, false);
+        SourceHealthStore.recordFailure(preferredTriedPlatform, SourceFailureKind.SOURCE_INVALID);
+        PluginDiagnostics.failure(preferredTriedPlatform, 'musicUrl', SourceFailureKind.SOURCE_INVALID,
+          '偏好音源拉流失败', musicItem.title);
+      }
+
       // 5.0 优先查音频缓存代理的完整缓存，命中则跳过插件直接播本地缓存
       //     在线/离线均适用：避免在线时等插件解析 URL 才能播放已缓存的歌曲
       const cachedUrl = await audioCacheProxy.getCachedUrlForMediaId(musicItem.platform + '@' + musicItem.id);
-      if (cachedUrl !== null) {
+      if (source === null && cachedUrl !== null) {
         source = new MediaSource();
         source.url = cachedUrl;
         this.setQualityInternal('standard');
         Log.debug('缓存命中: ' + musicItem.title);
       }
       // 5.1 缓存未命中：调插件获取音源
+      let pluginPullError: string = '';
       if (source === null) {
         for (const quality of qualityOrder) {
           if (this.isCurrentMusic(musicItem)) {
@@ -617,6 +677,7 @@ export class TrackPlayer {
                 const s = await plugin.methods.getMediaSource(musicItem, quality);
                 source = s === null ? null : s;
               } catch (e) {
+                pluginPullError = e instanceof Error ? e.message : '';
                 source = null;
               }
             } else {
@@ -629,6 +690,16 @@ export class TrackPlayer {
           } else {
             // 已切换到其他歌曲
             return;
+          }
+        }
+        if (plugin !== null && musicItem.platform !== LOCAL_PLUGIN_PLATFORM) {
+          if (source !== null) {
+            SourceHealthStore.recordSuccess(plugin.name);
+          } else {
+            const kind: SourceFailureKind = SourceFailure.classify(pluginPullError);
+            SourceHealthStore.recordFailure(plugin.name, kind);
+            PluginDiagnostics.failure(plugin.name, 'musicUrl', kind, '拉取播放地址失败',
+              musicItem.title + '：' + pluginPullError);
           }
         }
       }
@@ -724,6 +795,13 @@ export class TrackPlayer {
         await this.setTrackSource(freshTrack);
       }
 
+      // 9.1 记录音源健康度与软偏好（成功次数累积到阈值才会成为正式偏好）
+      const usedPlatform: string = plugin !== null ? plugin.name : musicItem.platform;
+      if (musicItem.platform !== LOCAL_PLUGIN_PLATFORM && localPath === null && usedPlatform.length > 0) {
+        SourceHealthStore.recordSuccess(usedPlatform);
+        PreferredSourceStore.recordPlayResult(musicItem, usedPlatform, true);
+      }
+
       // 9. 获取补充信息
       let info: JsonRecord | null = null;
       try {
@@ -753,16 +831,36 @@ export class TrackPlayer {
         this.ee.emit('cellular-forbidden', new CellularForbiddenEvent());
       } else if (message === PlayFailReason.INVALID_SOURCE) {
         Log.debug('音源为空，播放失败');
-        // 拉源失败（典型：导入歌单匹配到的音源这条已不可用）：先自动换一次源续播，
-        // 成功则回写歌单/队列，用户无须手动长按换源；换不到才走原跳过策略
+        // 拉源失败（典型：导入歌单匹配到的音源这条已不可用）：分类记录失败原因，
+        // 再按「匹配分 + 健康度」排序的候选链逐个验证尝试，验证可播才回写歌单/队列；
+        // 全部失败才走跳过策略。UI 会显示当前尝试的是第几个候选。
         const failedItem: MusicItem | null =
           musicItem === undefined || musicItem === null ? null : musicItem;
-        if (appConfig.getTryChangeSourceWhenPlayFail() && this.autoSwitchDepth < 2 &&
+        const kind: SourceFailureKind = SourceFailureKind.SOURCE_INVALID;
+        if (failedItem !== null) {
+          PluginDiagnostics.failure(failedItem.platform, 'play', kind, '拉取播放地址失败', failedItem.title);
+          if (failedItem.platform !== LOCAL_PLUGIN_PLATFORM) {
+            SourceHealthStore.recordFailure(failedItem.platform, kind);
+            PreferredSourceStore.recordPlayResult(failedItem, failedItem.platform, false);
+          }
+        }
+        if (appConfig.getTryChangeSourceWhenPlayFail() && !this.autoSwitchChain && !this.handlingPlayFail &&
           failedItem !== null && failedItem.platform !== LOCAL_PLUGIN_PLATFORM) {
-          this.autoSwitchDepth++;
+          this.autoSwitchChain = true;
           try {
-            const alt: MusicItem | null = await LxmcImport.resolveSource(failedItem, failedItem.platform);
-            if (alt !== null && !MediaUtils.isSameMediaItem(alt, failedItem)) {
+            showUiToast(ContextHolder.getUiContext(),
+              '「' + failedItem.platform + '」不可用（' + SourceFailure.label(kind) + '），正在自动换源');
+            const alts: Array<MusicItem> = await LxmcImport.resolveSourceCandidates(failedItem, failedItem.platform, 3);
+            for (let i = 0; i < alts.length; i++) {
+              if (!this.isCurrentMusic(failedItem)) {
+                return;
+              }
+              const alt: MusicItem = alts[i];
+              showUiToast(ContextHolder.getUiContext(),
+                '正在尝试「' + alt.platform + '」(' + (i + 1).toString() + '/' + alts.length.toString() + ')');
+              if (!this.isCurrentMusic(failedItem)) {
+                return;
+              }
               musicSheet.replaceMusicEverywhere(failedItem, alt);
               this.replaceInQueue(failedItem, alt);
               this.setCurrentMusic(alt);
@@ -774,9 +872,11 @@ export class TrackPlayer {
           } catch (switchErr) {
             Log.warn('自动换源失败: ' + (switchErr instanceof Error ? switchErr.message : ''));
           } finally {
-            this.autoSwitchDepth--;
+            this.autoSwitchChain = false;
           }
         }
+        showUiToast(ContextHolder.getUiContext(),
+          '音源不可用（' + SourceFailure.label(kind) + '），' + SourceFailure.hint(kind));
         await this.handlePlayFail();
       } else if (message === PlayFailReason.PLAY_LIST_IS_EMPTY) {
         // 队列是空的
@@ -784,9 +884,15 @@ export class TrackPlayer {
         // 洛雪导入且实时匹配仍无结果：不跳曲，提示可手动换源
         const failedTitle: string = musicItem === null || musicItem === undefined ? '' : musicItem.title;
         Log.warn('未匹配到可用音源，无法播放: ' + failedTitle);
+        PluginDiagnostics.failure('lx_import', 'resolve', SourceFailureKind.NO_MATCH, '未匹配到可用音源', failedTitle);
         showUiToast(ContextHolder.getUiContext(), '没有音源能匹配到这首，可长按手动换源');
       } else {
+        const kind: SourceFailureKind = SourceFailure.classify(message);
+        const failedPlatform: string = musicItem === null || musicItem === undefined ? '' : musicItem.platform;
         Log.error('播放失败: ' + message);
+        PluginDiagnostics.failure(failedPlatform, 'play', kind, '播放失败', message);
+        showUiToast(ContextHolder.getUiContext(),
+          '播放失败（' + SourceFailure.label(kind) + '），' + SourceFailure.hint(kind));
         await this.handlePlayFail();
       }
     }
@@ -982,6 +1088,35 @@ export class TrackPlayer {
    * 手动更换音源：用新条目替换队列中的当前项并播放
    * 返回是否成功（失败多为新音源不可用）
    */
+  /**
+   * 验证某条目当前是否真的能取到播放地址（换源前置校验）：
+   * 预拉一次 getMediaSource，拿到非空 URL 才算可播；失败不写回歌单、不打断当前播放。
+   */
+  async verifySourcePlayable(item: MusicItem): Promise<boolean> {
+    if (item.platform === LOCAL_PLUGIN_PLATFORM || MediaUtils.getLocalPath(item) !== null) {
+      return true;
+    }
+    const plugin: Plugin | null = pluginManager.getByMedia(item) ?? pluginManager.getByName(item.platform);
+    if (plugin === null || !plugin.hasMethod('getMediaSource')) {
+      return false;
+    }
+    const qualityOrder = Qualities.getQualityOrder(
+      appConfig.getDefaultPlayQuality(),
+      appConfig.getPlayQualityOrder(),
+    );
+    for (const quality of qualityOrder) {
+      try {
+        const s: MediaSource | null = await plugin.methods.getMediaSource(item, quality);
+        if (s !== null && s.url.length > 0) {
+          return true;
+        }
+      } catch (e) {
+        // 继续尝试下一音质
+      }
+    }
+    return false;
+  }
+
   async changeSource(newItem: MusicItem): Promise<boolean> {
     const musicItem = this.currentMusicItem;
     if (musicItem === null) {
@@ -1044,13 +1179,55 @@ export class TrackPlayer {
       tasks.push(TrackPlayer.searchBestFromPlugin(plugin, keyword, musicItem));
     }
     const results = await Promise.all(tasks);
-    const candidates: Array<MusicItem> = [];
+    const healthy: Array<MusicItem> = [];
+    const cooling: Array<MusicItem> = [];
     for (const item of results) {
-      if (item !== null) {
-        candidates.push(item);
+      if (item === null) {
+        continue;
+      }
+      if (SourceHealthStore.isCooling(item.platform)) {
+        cooling.push(item);
+      } else {
+        healthy.push(item);
       }
     }
+    const candidates: Array<MusicItem> = healthy.length > 0 ? healthy.concat(cooling) : cooling;
+    candidates.sort((a: MusicItem, b: MusicItem): number => {
+      return SourceHealthStore.penalty(a.platform) - SourceHealthStore.penalty(b.platform);
+    });
     return candidates;
+  }
+
+  /**
+   * 手动换源完整候选列表：先给出各插件搜索命中的真实匹配条目；
+   * 对「已启用但未搜到/不支持搜索」的音源，再追加一条沿用原歌曲 ID/原始信息的兜底候选，
+   * 让用户可以选择任意已启用音源尝试（尤其是多平台聚合类 LX 音源）。
+   */
+  async searchAlternateSourcesWithAll(musicItem: MusicItem): Promise<Array<MusicItem>> {
+    const out: Array<MusicItem> = await this.searchAlternateSources(musicItem);
+    const hasPlatform: Set<string> = new Set<string>();
+    for (const c of out) {
+      hasPlatform.add(c.platform);
+    }
+    const plugins: Array<Plugin> = pluginManager.getPluginsWithAbility('getMediaSource');
+    for (const p of plugins) {
+      if (p.name.length === 0 || p.name === musicItem.platform || p.name === LOCAL_PLUGIN_PLATFORM ||
+        p.name === CLOUD_PLUGIN_PLATFORM || hasPlatform.has(p.name)) {
+        continue;
+      }
+      if (MediaUtils.getLocalPath(musicItem) !== null) {
+        continue;
+      }
+      const clone: MusicItem = musicItem.clone();
+      clone.platform = p.name;
+      clone.url = '';
+      const cleared: Record<string, MediaSource> = {};
+      clone.source = cleared;
+      clone.extras['__fallback_match'] = '1';
+      out.push(clone);
+      hasPlatform.add(p.name);
+    }
+    return out;
   }
 
   /** 单插件搜索同一首歌并取最优匹配（超时/失败返回 null） */
@@ -1164,6 +1341,44 @@ export class TrackPlayer {
     this.ee.emit('quality-changed', ev);
   }
 
+  /**
+   * 换源超时自动跳过守卫：拉源开始（sourceLoading=true）时启动 10s 定时器，
+   * 到期若该歌曲仍在加载（源未就绪），按设置自动跳下一首，避免永久卡在"正在加载"。
+   * 源就绪（sourceLoading=false）或切歌时取消，避免误伤正常播放。
+   */
+  private armSourceSwitchTimer(musicItem: MusicItem): void {
+    this.cancelSourceSwitchTimer();
+    if (musicItem.platform === LOCAL_PLUGIN_PLATFORM ||
+      !appConfig.getSkipOnSourceSwitchTimeout()) {
+      return;
+    }
+    this.sourceSwitchGuardMusic = musicItem;
+    this.sourceSwitchTimer = setTimeout(() => {
+      this.sourceSwitchTimer = -1;
+      const guarded = this.sourceSwitchGuardMusic;
+      this.sourceSwitchGuardMusic = null;
+      // 仅当仍是这首歌并且仍在加载中才跳过（已就绪/已切歌则忽略）
+      if (guarded === null || !this.isCurrentMusic(guarded) || !this.sourceLoadingInternal) {
+        return;
+      }
+      Log.warn('换源超时(10s)，自动跳过: ' + guarded.title);
+      PluginDiagnostics.failure(guarded.platform, 'play', SourceFailureKind.NET_UNREACHABLE,
+        '拉源超时（10s），自动跳过', guarded.title);
+      showUiToast(ContextHolder.getUiContext(), '拉源超时，已自动跳过');
+      this.setSourceLoadingInternal(false);
+      this.handlePlayFail().catch(() => {
+      });
+    }, 10000);
+  }
+
+  private cancelSourceSwitchTimer(): void {
+    if (this.sourceSwitchTimer !== -1) {
+      clearTimeout(this.sourceSwitchTimer);
+      this.sourceSwitchTimer = -1;
+    }
+    this.sourceSwitchGuardMusic = null;
+  }
+
   private setSourceLoadingInternal(loading: boolean): void {
     if (this.sourceLoadingInternal === loading) {
       return;
@@ -1172,6 +1387,10 @@ export class TrackPlayer {
     const ev = new SourceLoadingChangedEvent();
     ev.loading = loading;
     this.ee.emit('source-loading-changed', ev);
+    // 源就绪时撤销换源超时守卫（拉源完成，不再需要跳过）
+    if (!loading) {
+      this.cancelSourceSwitchTimer();
+    }
   }
 
   /**

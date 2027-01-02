@@ -20,6 +20,8 @@ interface CacheEntry {
   size: number;
   lastAccess: number;
   contentType: string;
+  /** 上游直链最近一次写入/变更时间戳（用于直链过期校验） */
+  urlUpdatedAt?: number;
 }
 
 /** 解析后的 HTTP 请求 */
@@ -54,6 +56,8 @@ export class AudioCacheProxy {
   private static readonly MAX_HEADER_SIZE: number = 64 * 1024;
   private static readonly SEND_CHUNK_SIZE: number = 256 * 1024;
   private static readonly INDEX_FLUSH_INTERVAL_MS: number = 5000;
+  /** 缓存索引里记录的上游直链有效期（超过则不再直接复用，回退在线重新取链） */
+  private static readonly URL_CACHE_TTL_MS: number = 15 * 60 * 1000;
 
   private server: socket.TCPSocketServer | null = null;
   private port: number = 0;
@@ -157,6 +161,12 @@ export class AudioCacheProxy {
     }
     const mediaPath = PathConst.musicCachePath + cacheKey + '.media';
     if (!FileUtils.exists(mediaPath)) {
+      return null;
+    }
+    // 上游直链可能已过期（旧索引无 urlUpdatedAt 时按 lastAccess 兜底判断）
+    const updatedAt: number = entry.urlUpdatedAt !== undefined && entry.urlUpdatedAt > 0
+      ? entry.urlUpdatedAt : entry.lastAccess;
+    if (updatedAt <= 0 || Date.now() - updatedAt > AudioCacheProxy.URL_CACHE_TTL_MS) {
       return null;
     }
     return entry.url;
@@ -661,14 +671,21 @@ export class AudioCacheProxy {
   private ensureEntry(cacheKey: string, url: string): void {
     const existing = this.entries.get(cacheKey);
     if (existing !== undefined) {
-      existing.url = url;
+      if (existing.url !== url) {
+        existing.url = url;
+        existing.urlUpdatedAt = Date.now();
+        this.markIndexDirty();
+      } else if (existing.urlUpdatedAt === undefined) {
+        existing.urlUpdatedAt = existing.lastAccess;
+      }
       return;
     }
     const entry: CacheEntry = {
       url: url,
       size: 0,
       lastAccess: Date.now(),
-      contentType: ''
+      contentType: '',
+      urlUpdatedAt: Date.now()
     };
     this.entries.set(cacheKey, entry);
     this.markIndexDirty();
@@ -738,7 +755,8 @@ export class AudioCacheProxy {
         url: JsonUtil.recStr(item, 'url'),
         size: JsonUtil.recNum(item, 'size', 0),
         lastAccess: JsonUtil.recNum(item, 'lastAccess', 0),
-        contentType: JsonUtil.recStr(item, 'contentType')
+        contentType: JsonUtil.recStr(item, 'contentType'),
+        urlUpdatedAt: JsonUtil.recNum(item, 'urlUpdatedAt', 0)
       };
       if (entry.url.length > 0) {
         this.entries.set(key, entry);
@@ -754,7 +772,8 @@ export class AudioCacheProxy {
         'url': e.url,
         'size': e.size,
         'lastAccess': e.lastAccess,
-        'contentType': e.contentType
+        'contentType': e.contentType,
+        'urlUpdatedAt': e.urlUpdatedAt !== undefined ? e.urlUpdatedAt : e.lastAccess
       };
       entriesRec[key] = item;
     });
@@ -781,7 +800,8 @@ export class AudioCacheProxy {
           url: '',
           size: FileUtils.fileSize(mediaPath),
           lastAccess: Date.now(),
-          contentType: ''
+          contentType: '',
+          urlUpdatedAt: Date.now()
         };
         this.entries.set(key, entry);
         this.markIndexDirty();

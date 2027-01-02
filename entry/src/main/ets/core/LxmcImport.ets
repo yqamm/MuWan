@@ -11,6 +11,7 @@ import { Plugin } from '../plugin/Plugin';
 import { musicSheet } from './MusicSheet';
 import { FileUtils } from '../utils/FileUtils';
 import { MinDistance } from '../utils/MinDistance';
+import { SourceHealthStore } from './SourceHealthStore';
 
 /**
  * 洛雪音乐（.lxmc）歌单导入
@@ -144,10 +145,13 @@ export class LxmcImport {
   // ───────────────────────── 播放期实时匹配 ─────────────────────────
 
   /** 播放期匹配成功缓存（同一首不重复搜；键 = 归一化 歌名|歌手） */
-  private static playCache: Map<string, MusicItem> = new Map<string, MusicItem>();
+  private static playCache: Map<string, MusicItem> = new Map();
+  /** 播放期匹配成功缓存时间（命中结果带 TTL，避免一次偶然命中长期固化） */
+  private static playCacheAt: Map<string, number> = new Map();
   /** 播放期匹配失败负缓存（键 → 时间戳）；TTL 内不重复搜索，避免每次点播放都等数秒 */
-  private static missCache: Map<string, number> = new Map<string, number>();
+  private static missCache: Map<string, number> = new Map();
   private static readonly MISS_TTL_MS = 5 * 60 * 1000;
+  private static readonly HIT_TTL_MS = 10 * 60 * 1000;
 
   /**
    * 播放期实时匹配：为「导入时未匹配到音源」的占位条目、或拉源失败的条目
@@ -161,7 +165,8 @@ export class LxmcImport {
     }
     const key = LxmcImport.cacheKey(item.title, item.artist) + '#' + excludePlatform;
     const cached: MusicItem | undefined = LxmcImport.playCache.get(key);
-    if (cached !== undefined) {
+    const cachedAt: number | undefined = LxmcImport.playCacheAt.get(key);
+    if (cached !== undefined && cachedAt !== undefined && Date.now() - cachedAt < LxmcImport.HIT_TTL_MS) {
       return LxmcImport.withFallback(cached.clone(), item);
     }
     const missedAt: number | undefined = LxmcImport.missCache.get(key);
@@ -174,8 +179,78 @@ export class LxmcImport {
       return null;
     }
     LxmcImport.playCache.set(key, hit.clone());
+    LxmcImport.playCacheAt.set(key, Date.now());
     LxmcImport.missCache.delete(key);
     return LxmcImport.withFallback(hit.clone(), item);
+  }
+
+  /**
+   * 播放期换源候选链：并发搜索各音源，按「匹配分 + 健康度惩罚」排序返回多个候选，
+   * 供自动换源逐个验证与尝试；健康度差的音源降权，冷却中的音源在有健康候选时跳过。
+   * @param excludePlatform 排除的当前平台
+   * @param maxCount 最多返回候选数
+   */
+  static async resolveSourceCandidates(item: MusicItem, excludePlatform: string = '',
+    maxCount: number = 3): Promise<Array<MusicItem>> {
+    const out: Array<MusicItem> = [];
+    if (item.title.length === 0 || LxmcImport.isLocalDummy(item)) {
+      return out;
+    }
+    const keywords: Array<string> = LxmcImport.keywordList(item);
+    if (keywords.length === 0) {
+      return out;
+    }
+    const plugins: Array<Plugin> = LxmcImport.sortedAlivePlugins();
+    if (plugins.length === 0) {
+      return out;
+    }
+    const tasks: Array<Promise<Array<MusicItem> | null>> = [];
+    for (const plugin of plugins) {
+      tasks.push(LxmcImport.searchPluginTimed(plugin, keywords[0]));
+    }
+    const groups: Array<Array<MusicItem> | null> = await Promise.all(tasks);
+    const candidates: Array<MusicItem> = [];
+    for (let i = 0; i < plugins.length; i++) {
+      const group: Array<MusicItem> | null = groups[i];
+      if (group === null) {
+        LxmcImport.notePlugin(plugins[i], true);
+        continue;
+      }
+      LxmcImport.notePlugin(plugins[i], false);
+      let best: MusicItem | null = null;
+      let bestScore: number = Number.POSITIVE_INFINITY;
+      for (const cand of group) {
+        if (excludePlatform.length > 0 && cand.platform === excludePlatform) {
+          continue;
+        }
+        const sc: number = LxmcImport.scoreOf(item, cand);
+        if (sc < 0) {
+          continue;
+        }
+        if (sc < bestScore) {
+          bestScore = sc;
+          best = cand;
+        }
+      }
+      if (best !== null) {
+        candidates.push(best);
+      }
+    }
+    if (candidates.length === 0) {
+      return out;
+    }
+    candidates.sort((a: MusicItem, b: MusicItem): number => {
+      const sa: number = LxmcImport.scoreOf(item, a) + SourceHealthStore.penalty(a.platform) * 2;
+      const sb: number = LxmcImport.scoreOf(item, b) + SourceHealthStore.penalty(b.platform) * 2;
+      return sa - sb;
+    });
+    for (const cand of candidates) {
+      out.push(cand);
+      if (out.length >= maxCount) {
+        break;
+      }
+    }
+    return out;
   }
 
   /** 匹配结果缺封面/时长时用原条目补齐 */
@@ -689,13 +764,7 @@ export class LxmcImport {
     if (keywords.length === 0) {
       return null;
     }
-    const plugins = pluginManager.getSearchablePlugins(SupportMediaType.Music);
-    const alive: Array<Plugin> = [];
-    for (const p of plugins) {
-      if (!LxmcImport.isPluginBroken(p)) {
-        alive.push(p);
-      }
-    }
+    const alive: Array<Plugin> = LxmcImport.sortedAlivePlugins();
     if (alive.length === 0) {
       return null;
     }
@@ -798,6 +867,31 @@ export class LxmcImport {
     return n !== undefined && n >= LxmcImport.BREAKER_LIMIT;
   }
 
+  /**
+   * 可用音源排序：去掉本次会话熔断的，冷却中的音源在存在健康音源时跳过，
+   * 其余按健康度惩罚值升序（健康好的排前，搜索竞速时优先命中）。
+   */
+  private static sortedAlivePlugins(): Array<Plugin> {
+    const plugins: Array<Plugin> = pluginManager.getSearchablePlugins(SupportMediaType.Music);
+    const healthy: Array<Plugin> = [];
+    const cooling: Array<Plugin> = [];
+    for (const p of plugins) {
+      if (LxmcImport.isPluginBroken(p)) {
+        continue;
+      }
+      if (SourceHealthStore.isCooling(p.name)) {
+        cooling.push(p);
+      } else {
+        healthy.push(p);
+      }
+    }
+    const out: Array<Plugin> = healthy.length > 0 ? healthy : cooling;
+    out.sort((a: Plugin, b: Plugin): number => {
+      return SourceHealthStore.penalty(a.name) - SourceHealthStore.penalty(b.name);
+    });
+    return out;
+  }
+
   /** 记录音源健康度：成功清零，超时/异常累加（连续失败到阈值本次导入不再请求它） */
   private static notePlugin(plugin: Plugin, failed: boolean): void {
     if (!failed) {
@@ -887,6 +981,13 @@ export class LxmcImport {
     const a2 = LxmcImport.norm(cand.artist);
     if (a1.length > 0 && a2.length > 0) {
       if (!LxmcImport.artistMatches(target.artist, cand.artist)) {
+        return -1;
+      }
+    }
+    // 时长相差过大视为不同版本（Live/翻唱/伴奏），避免重匹配写错歌
+    if (target.duration > 0 && cand.duration > 0) {
+      const durDiff: number = Math.abs(target.duration - cand.duration);
+      if (durDiff > 8) {
         return -1;
       }
     }

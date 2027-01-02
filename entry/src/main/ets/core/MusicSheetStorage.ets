@@ -3,6 +3,8 @@ import { JsonUtil, JsonRecord } from '../utils/JsonUtil';
 import { SortType } from '../common/Consts';
 import { MusicItem } from '../common/model/MediaTypes';
 import { SheetItem } from '../common/model/SheetTypes';
+import { MediaUtils } from '../utils/MediaUtils';
+import { CLOUD_PLUGIN_PLATFORM, LOCAL_PLUGIN_PLATFORM } from '../common/Consts';
 
 /**
  * 歌单存储层（移植自 musicSheet/storage.ts）
@@ -71,11 +73,49 @@ export class MusicSheetStorage {
     return result;
   }
 
+  /**
+   * 歌单持久化前的清洗：网络歌曲只保存「歌曲身份 + 平台/id 绑定」，
+   * 不落盘播放直链与解析缓存（url / source / 相关 extras）。
+   * 直链有有效期且会随插件更新失效，统一由 MediaCache/AudioCacheProxy（带 TTL 与插件 hash）管理，
+   * 播放时再按当前插件实时取链；本地/云端等稳定直链保留。
+   */
+  private static toPlaylistRecord(it: MusicItem): JsonRecord {
+    const stable: boolean = it.platform === LOCAL_PLUGIN_PLATFORM ||
+      it.platform === CLOUD_PLUGIN_PLATFORM ||
+      it.platform === 'webdav' || it.platform === 'local' ||
+      MediaUtils.getLocalPath(it) !== null;
+    if (stable) {
+      return it.toPersistRecord();
+    }
+    const copy: MusicItem = it.clone();
+    copy.url = '';
+    copy.source = {};
+    const cleanExtras: Record<string, Object> = {};
+    for (const k of Object.keys(copy.extras)) {
+      const v: Object | null | undefined = copy.extras[k];
+      if (v !== undefined && v !== null && (k === 'headers' || k === 'userAgent' || k === '__lxLocalPath' ||
+        k === 'lyricOffset' || k === 'sumy_raw' || k.startsWith('lx_'))) {
+        cleanExtras[k] = v;
+      }
+    }
+    copy.extras = cleanExtras;
+    // qualities 里可能带搜索时返回的临时直链，不落盘（保留字段形态但清空 url）
+    const cleanQualities: JsonRecord = {};
+    for (const q of Object.keys(copy.qualities)) {
+      const qRec = JsonUtil.objToRecord(copy.qualities[q]);
+      if (qRec !== null && JsonUtil.recStr(qRec, 'url').length === 0) {
+        cleanQualities[q] = qRec;
+      }
+    }
+    copy.qualities = cleanQualities;
+    return copy.toPersistRecord();
+  }
+
   /** 存储歌单内的歌曲 */
   static setMusicList(sheetId: string, musicList: Array<MusicItem>): void {
     const arr: Array<JsonRecord> = [];
     for (const it of musicList) {
-      arr.push(it.toPersistRecord());
+      arr.push(MusicSheetStorage.toPlaylistRecord(it));
     }
     MusicSheetStorage.setData(sheetId, arr);
   }

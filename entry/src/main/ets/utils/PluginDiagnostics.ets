@@ -5,6 +5,8 @@ export interface PluginDiagnosticEntry {
   action: string
   message: string
   detail?: string
+  /** 失败分类码（SearchFailureKind 等），普通日志为空 */
+  kind?: string
 }
 
 const MAX_ENTRIES: number = 500
@@ -47,6 +49,24 @@ export class PluginDiagnostics {
     PluginDiagnostics.record('error', source, action, message, detail)
   }
 
+  /** 记录一次可归类的失败（带分类码，供诊断页筛选/展示） */
+  static failure(source: string, action: string, kind: string, message: string, detail: string = ''): void {
+    const item: PluginDiagnosticEntry = {
+      time: Date.now(),
+      level: 'error',
+      source: source,
+      action: action,
+      message: message,
+      detail: detail,
+      kind: kind
+    }
+    PluginDiagnostics.entries.push(item)
+    if (PluginDiagnostics.entries.length > MAX_ENTRIES) {
+      PluginDiagnostics.entries.splice(0, PluginDiagnostics.entries.length - MAX_ENTRIES)
+    }
+    console.error(`[PluginDiag][${source || 'unknown'}][${action}][${kind}] ${message}`, detail)
+  }
+
   static clear(): void {
     PluginDiagnostics.entries = []
   }
@@ -80,7 +100,8 @@ export class PluginDiagnostics {
       const hh: string = d.getHours().toString().padStart(2, '0')
       const mm: string = d.getMinutes().toString().padStart(2, '0')
       const ss: string = d.getSeconds().toString().padStart(2, '0')
-      let line: string = `[${hh}:${mm}:${ss}] [${e.level}] [${e.source || 'unknown'}/${e.action || 'runtime'}] ${e.message}`
+      const kindText: string = e.kind !== undefined && e.kind.length > 0 ? ` [${e.kind}]` : ''
+      let line: string = `[${hh}:${mm}:${ss}] [${e.level}] [${e.source || 'unknown'}/${e.action || 'runtime'}]${kindText} ${e.message}`
       if (e.detail !== undefined && e.detail.length > 0) {
         line += `\n    ${e.detail}`
       }

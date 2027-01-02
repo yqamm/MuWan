@@ -7,7 +7,8 @@
 //   │                        保住 MFOH 的用户变量 / cacheControl / hints 等特性
 //   ├─ LX v1（module.exports）─→ Sumy JsPluginEngine（js_engine.html）
 //   │                        该沙箱自带 MusicFree 适配器（js_engine.html L1325）
-//   ├─ LX v3（globalThis.lx）──→ Sumy JsPluginEngineV2（QuickJS 原生，懒初始化）
+//   ├─ LX v3（globalThis.lx）──→ Sumy JsPluginEngine（js_engine.html，内含 lx v3 事件兼容层）
+//   │                        QuickJS 版的 SHIM_* 目前是占位符，v3 无法执行，统一走 WebView 引擎
 //   └─ 自建 API（json 配置）──→ 走 SourceManager 注册表（后续阶段接入）
 //
 // 判定依据（复用 js_engine.html L1328 已验证的启发式）：
@@ -18,9 +19,6 @@ import { IPluginExecutor, PluginInstanceInfo } from './PluginTypes';
 import { WebPluginExecutor } from './WebPluginExecutor';
 import { SupportMediaType } from '../common/model/SheetTypes';
 import { JsPluginEngine } from '../utils/JsPluginEngine';
-// 注意：JsPluginEngineV2.ets 导出的类名也叫 JsPluginEngine（QuickJS 版），
-// 与 js_engine.html 版同名，靠 import 别名区分（与 SourceManager 的写法一致）
-import { JsPluginEngine as JsPluginEngineV2 } from '../utils/JsPluginEngineV2';
 import type { SongInfo } from '../model/MusicModel';
 import type { SourceConfig } from '../utils/SourceManager';
 
@@ -75,6 +73,7 @@ export class SumyPluginExecutor implements IPluginExecutor {
       // MusicFree：直接委托 MFOH 沙箱，零翻译
       const info: PluginInstanceInfo = await WebPluginExecutor.getInstance().mount(
         pluginKey, funcCode, appVersion);
+      console.info(`[SumyPluginExecutor] mounted mf platform=${info.platform} methods=${info.supportedMethods.join(',')}`);
       // 仍登记一份状态，callMethod 时据此直通
       this.states.set(pluginKey, {
         kind: 'mf',
@@ -84,14 +83,17 @@ export class SumyPluginExecutor implements IPluginExecutor {
       return info;
     }
 
-    // LX v1/v3：无需真正挂载（沙箱在首次调用时按需加载插件源码）
-    // 构造 PluginInstanceInfo，让 MFOH 的 UI 认识它支持哪些方法
+    // LX v1/v3：插件名必须取自脚本自身的 @name / platform 字段，
+    // 不能把 pluginKey（实为脚本内容 hash）当成音源平台名——否则歌单里记录的
+    // 音源名（如“元力MG”）与 pluginManager 中注册的 hash 对不上，播放时取不到插件。
     const config: SourceConfig = SumyPluginExecutor.buildConfig(pluginKey, funcCode, kind);
+    console.info(`[SumyPluginExecutor] mounted lx platform=${config.name} kind=${kind} version=${config.jsVersion ?? ''}`);
     this.states.set(pluginKey, { kind: kind, funcCode: funcCode, config: config });
 
     const info: PluginInstanceInfo = new PluginInstanceInfo();
-    info.platform = pluginKey;
-    info.version = '1.0.0';
+    info.platform = config.name;
+    const jsVer: string | undefined = config.jsVersion;
+    info.version = jsVer !== undefined && jsVer.length > 0 ? jsVer : '1.0.0';
     info.appVersion = appVersion;
     info.cacheControl = 'no-cache';
     info.supportedSearchType = [SupportMediaType.Music];
@@ -126,6 +128,12 @@ export class SumyPluginExecutor implements IPluginExecutor {
     if (funcCode.length === 0) {
       return 'mf';
     }
+    // LX 原生取链方法（v1 插件如 xiaogou.js 有；MusicFree 没有，MusicFree 用 getMediaSource）
+    // 放在 v3 判定之前：带 module.exports 且导出 getMusicUrl 的插件即使引用了 lx.request 也是 v1
+    const hasLxGetMethod: boolean = /(?:getMusicUrl|getMusicInfo)\s*[:=(]/.test(funcCode);
+    if (hasLxGetMethod) {
+      return 'v1';
+    }
     // v3：LX 现代事件驱动格式
     if (/globalThis\s*\.\s*lx/.test(funcCode)) {
       return 'v3';
@@ -138,13 +146,8 @@ export class SumyPluginExecutor implements IPluginExecutor {
     }
     // MusicFree 独有字段（js_engine.html 的 isMusicFree 判定）
     const hasMfMarker: boolean = /(?:primaryKey|supportedSearchType|srcUrl|hints)\s*:/.test(funcCode);
-    // LX 原生取链方法（原生 v1 插件如 xiaogou.js 有，MusicFree 没有）
-    const hasLxGetMethod: boolean = /(?:getMusicUrl|getMusicInfo)\s*[:=]/.test(funcCode);
-    if (hasMfMarker && !hasLxGetMethod) {
+    if (hasMfMarker) {
       return 'mf';
-    }
-    if (hasLxGetMethod) {
-      return 'v1';
     }
     // 兜底：有 module.exports 且无任何 v3 特征 → 交 MFOH 沙箱尝试
     //（MFOH 沙箱挂载失败会抛错，调用方据此可改走 LX 路径）
@@ -152,15 +155,49 @@ export class SumyPluginExecutor implements IPluginExecutor {
   }
 
   private static buildConfig(pluginKey: string, funcCode: string, kind: SourceKind): SourceConfig {
+    const name: string = kind === 'mf'
+      ? pluginKey
+      : SumyPluginExecutor.detectPlatformName(funcCode, kind, pluginKey);
     const config: SourceConfig = {
-      name: pluginKey,
+      name: name,
       type: 'lx_plugin',
       jsSource: funcCode,
-      jsPlatform: pluginKey,
-      jsVersion: '',
+      jsPlatform: name,
+      jsVersion: SumyPluginExecutor.detectPluginVersion(funcCode),
       jsMode: kind,
     };
     return config;
+  }
+
+  /** 从 LX 脚本元信息提取音源平台名：v3 用 @name，v1 用 platform 字段；找不到才回退 hash */
+  private static detectPlatformName(funcCode: string, kind: SourceKind, fallback: string): string {
+    if (kind === 'v3') {
+      const nm = funcCode.match(/@name\s+([^\r\n]+)/);
+      if (nm !== null) {
+        let name: string = nm[1].trim();
+        const bi: number = name.search(/[\[（(]/);
+        if (bi > 0) {
+          name = name.substring(0, bi).trim();
+        }
+        if (name.length > 0) {
+          return name;
+        }
+      }
+    }
+    const pm = funcCode.match(/\bplatform\s*:\s*['"]([^'"]+)['"]/);
+    if (pm !== null && pm[1].trim().length > 0) {
+      return pm[1].trim();
+    }
+    return fallback;
+  }
+
+  private static detectPluginVersion(funcCode: string): string {
+    const vm = funcCode.match(/@version\s+([^\r\n]+)/);
+    if (vm !== null) {
+      return vm[1].trim();
+    }
+    const v2 = funcCode.match(/\bversion\s*:\s*['"](\d[^'"]*)['"]/);
+    return v2 !== null ? v2[1] : '';
   }
 
   // ───────────────────── LX 引擎调用 + 协议翻译 ─────────────────────
@@ -197,11 +234,9 @@ export class SumyPluginExecutor implements IPluginExecutor {
       const empty: MfSearchResult = { data: [], isEnd: true };
       return JSON.stringify(empty);
     }
-    const songs: SongInfo[] = state.kind === 'v1'
-      ? await JsPluginEngine.search(state.config, keyword)
-      : await JsPluginEngineV2.search(state.config, keyword);
+    const songs: SongInfo[] = await JsPluginEngine.search(state.config, keyword);
     if (songs.length === 0) {
-      const err: string = state.kind === 'v1' ? JsPluginEngine.lastError : JsPluginEngineV2.lastError;
+      const err: string = JsPluginEngine.lastError;
       if (err.length > 0) {
         throw new Error(err);
       }
@@ -222,11 +257,9 @@ export class SumyPluginExecutor implements IPluginExecutor {
       throw new Error('getMediaSource 缺少 musicItem 参数');
     }
     const song: SongInfo = SumyPluginExecutor.recordToSong(args[0], state.config.name);
-    const url: string = state.kind === 'v1'
-      ? await JsPluginEngine.getPlayUrl(state.config, song)
-      : await JsPluginEngineV2.getPlayUrl(state.config, song);
+    const url: string = await JsPluginEngine.getPlayUrl(state.config, song);
     if (url.length === 0) {
-      const err: string = state.kind === 'v1' ? JsPluginEngine.lastError : JsPluginEngineV2.lastError;
+      const err: string = JsPluginEngine.lastError;
       throw new Error(err.length > 0 ? err : '取链失败');
     }
     const emptyHeaders: Record<string, string> = {};
@@ -241,9 +274,7 @@ export class SumyPluginExecutor implements IPluginExecutor {
       return JSON.stringify(empty);
     }
     const song: SongInfo = SumyPluginExecutor.recordToSong(args[0], state.config.name);
-    const lrc: string = state.kind === 'v1'
-      ? await JsPluginEngine.getLyric(state.config, song)
-      : await JsPluginEngineV2.getLyric(state.config, song);
+    const lrc: string = await JsPluginEngine.getLyric(state.config, song);
     const lr: MfLyricResult = { rawLrc: lrc, translation: '' };
     return JSON.stringify(lr);
   }

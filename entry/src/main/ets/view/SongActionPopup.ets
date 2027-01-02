@@ -13,6 +13,9 @@ import { LOCAL_PLUGIN_PLATFORM } from '../common/Consts';
 import { MusicOptionsSheet } from './MusicOptionsSheet';
 import { BatchSheetPicker } from './BatchSheetPicker';
 import { MusicRow } from './MusicRow';
+import { PreferredSourceStore } from '../core/PreferredSourceStore';
+import { uiMaterial } from '@kit.ArkUI';
+import { isImmersiveMaterialUsable } from '../utils/UiUtils';
 
 /**
  * 歌曲操作弹窗的上下文（决定 a-h 各条目的可用性）
@@ -87,12 +90,12 @@ const PREVIEW_CARD_WIDTH: number = 280;
  * （同理：任何 `@Builder` 成员方法都不能作为裸值传给普通函数。）
  */
 export function songActionPopupOptions(builder: CustomBuilder, onClose: () => void): CustomPopupOptions {
-  return {
+  const options: CustomPopupOptions = {
     builder: builder,
     // 出现在宿主歌曲行正下方
     placement: Placement.Bottom,
     enableArrow: false,
-    // 弹窗本体全透明：只显示卡片自己绘制的背景与圆角
+    // 弹窗本体全透明：背景由弹窗级系统材质（支持时）或卡片自绘背景（降级时）提供
     popupColor: Color.Transparent,
     backgroundBlurStyle: BlurStyle.NONE,
     shadow: { radius: 0, color: Color.Transparent },
@@ -107,6 +110,18 @@ export function songActionPopupOptions(builder: CustomBuilder, onClose: () => vo
       }
     }
   };
+  // 系统级菜单材质必须设置在弹窗级（CustomPopupOptions.systemMaterial）才生效；
+  // 在弹窗内容里的普通 Column 上设置 ImmersiveMaterial 不生效且会清掉背景色。
+  if (isImmersiveMaterialUsable()) {
+    options.systemMaterial = new uiMaterial.ImmersiveMaterial({
+      style: uiMaterial.ImmersiveStyle.REGULAR,
+      applyShadow: true,
+      colorInvert: false,
+      interactive: false
+    });
+    options.radius = 18;
+  }
+  return options;
 }
 
 /** 条目可用性与本地音乐判断（卡片与操作共用同一套规则） */
@@ -166,16 +181,19 @@ export class SongActionOps {
         trackPlayer.changeSource(target).then((ok: boolean): void => {
           if (ok) {
             musicSheet.replaceMusicEverywhere(item, target);
+            PreferredSourceStore.setPreferred(target);
             toast('已更换为「' + target.platform + '」音源');
           } else {
-            toast('更换音源失败');
+            toast('「' + target.platform + '」音源不可用，请换一个');
           }
         });
         return;
       }
+      // 非播放中：替换队列与歌单条目
       const inQueue = trackPlayer.replaceInQueue(item, target);
       const saved = musicSheet.replaceMusicEverywhere(item, target);
       if (inQueue || saved > 0) {
+        PreferredSourceStore.setPreferred(target);
         toast('已更换为「' + target.platform + '」音源');
       } else {
         toast('该歌曲不在播放队列或我的歌单中');
@@ -215,6 +233,12 @@ export class SongActionOps {
 export struct SongActionMenuCard {
   @Require @Param item: MusicItem;
   @Param context: SongActionContext = SongActionContext.SUBSCRIBED;
+  /** 弹窗级系统材质生效时卡片透明（让材质透出）；否则卡片自绘实色背景保证可见 */
+  private materialOn: boolean = isImmersiveMaterialUsable();
+
+  aboutToAppear(): void {
+    this.materialOn = isImmersiveMaterialUsable();
+  }
   /** 所在页面是否支持多选（搜索结果等无批量能力的页面置灰） */
   @Param multiSelectEnabled: boolean = true;
   /** 内容形态（搜索页用 SEARCH：条目更精简、顺序不同） */
@@ -279,8 +303,9 @@ export struct SongActionMenuCard {
       }, (spec: SongActionSpec) => spec.key)
     }
     .width(CARD_WIDTH)
-    .backgroundColor($r('sys.color.background_secondary'))
+    .backgroundColor(this.materialOn ? Color.Transparent : $r('sys.color.background_secondary'))
     .borderRadius(18)
+    .shadow({ radius: 0, color: Color.Transparent })
     .padding({ left: 8, right: 8, top: 10, bottom: 10 })
   }
 
@@ -353,6 +378,12 @@ export struct SongActionPopupContent {
   @Param variant: SongActionMenuVariant = SongActionMenuVariant.DEFAULT;
   /** 条目键：a/b/c/d/e/f/g/h + source(换源)/multi(多选)/selectAll(全选) */
   @Event onAction: (key: string) => void = (_key: string): void => {};
+  /** 弹窗级系统材质生效时卡片透明；否则自绘实色背景保证可见 */
+  private materialOn: boolean = isImmersiveMaterialUsable();
+
+  aboutToAppear(): void {
+    this.materialOn = isImmersiveMaterialUsable();
+  }
 
   @Builder
   PreviewCard() {
@@ -370,8 +401,9 @@ export struct SongActionPopupContent {
       })
     }
     .width(PREVIEW_CARD_WIDTH)
-    .backgroundColor($r('sys.color.background_secondary'))
+    .backgroundColor(this.materialOn ? Color.Transparent : $r('sys.color.background_secondary'))
     .borderRadius(18)
+    .shadow({ radius: 0, color: Color.Transparent })
     .clip(true)
   }
 

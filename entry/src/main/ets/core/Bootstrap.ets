@@ -9,6 +9,7 @@ import { musicSheet } from './MusicSheet';
 import { musicHistory } from './MusicHistory';
 import { localMusicSheet } from './LocalMusicSheet';
 import { trackPlayer } from './TrackPlayer';
+import { SourceBindingSync } from './SourceBindingSync';
 import { mediaSession } from './MediaSession';
 import { lyricManager } from './LyricManager';
 import { ScheduleClose } from '../utils/ScheduleClose';
@@ -99,6 +100,8 @@ export class Bootstrap {
 
     // 5. 播放器 + 媒体会话 + 歌词 + 定时关闭
     await trackPlayer.setupTrackPlayer();
+    // 6.0 后台同步音源绑定：插件更新/删除后失效旧直链缓存，歌单里丢失插件的歌曲自动重新匹配
+    SourceBindingSync.syncInBackground();
     await mediaSession.setup();
     lyricManager.setup();
     ScheduleClose.setup();
